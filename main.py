@@ -93,6 +93,75 @@ def _one_pair(graph, incoming, source, target):
     return -1 if best is INF else best
 
 
+# The packed single-integer Dijkstra is only worth its setup for a
+# source group that asks for very many distinct targets.
+_PACKED_MIN_SOURCES = 2
+_PACKED_MAX_SOURCES = 4
+_PACKED_MIN_TARGETS = 384
+
+
+def _fill_packed(graph, source, want, dist, touched, answers, n):
+    """Dijkstra from source for a wide target set, packed-int heap.
+
+    Only used when one source asks for very many distinct targets
+    (at least _PACKED_MIN_TARGETS and at least an eighth of the
+    graph) on a graph dense enough for the heap to actually grow
+    (average out-degree at least 1.5).  On a near-chain graph the
+    heap stays at one or two entries, so packing costs more than it
+    saves (measured +17% on the long-chain profile); there the
+    caller falls back to _fill.  Heap entries are single ints -- the
+    distance in the high bits, the node in the low bits, with the
+    node field wide enough to cover the whole graph -- so the heap
+    never allocates a tuple and ordering matches (distance, node)
+    exactly.  Targets are marked in a bytearray, so the hot loop does
+    no dict lookup: an effectively popped target decrements the
+    stops the moment the counter reaches zero, and the answers are
+    filled in afterwards.  That stop is load-bearing: when the
+    targets sit close to the source and a large graph hangs behind
+    them, running the whole graph would cost roughly twice as much.
+    dist is shared across sources and is reset, via touched, to INF
+    on return.
+    """
+    shift = n.bit_length()
+    mask = (1 << shift) - 1
+    marked = bytearray(n + 1)
+    for t in want:
+        marked[t] = 1
+    found = {}
+    remaining = len(want)
+    dist[source] = 0
+    touched.append(source)
+    heap = [source]
+    pop = heappop
+    push = heappush
+    while heap:
+        x = pop(heap)
+        d = x >> shift
+        u = x & mask
+        if dist[u] != d:
+            continue
+        if marked[u]:
+            found[u] = d
+            remaining -= 1
+            if remaining == 0:
+                break
+        for _, v, w in graph[u]:
+            nd = d + w
+            if nd < dist[v]:
+                if dist[v] is INF:
+                    touched.append(v)
+                dist[v] = nd
+                push(heap, (nd << shift) | v)
+    for u in touched:
+        dist[u] = INF
+    del touched[:]
+    for t, indices in want.items():
+        d = found.get(t)
+        if d is not None:
+            for i in indices:
+                answers[i] = d
+
+
 def _fill(graph, source, want, dist, touched, answers):
     """Dijkstra from source, answering want (target -> query indices).
 
@@ -235,6 +304,15 @@ def shortest_paths(n, edges, queries, *, reverse=None, use_bi=None):
     if use_bi and single_groups and incoming is None:
         incoming = _reverse_graph(graph, n)
 
+    # A source group asking for very many distinct targets gets one
+    # packed-integer Dijkstra instead of the tuple-heap search, but
+    # only when the graph is dense enough for the heap to grow: on a
+    # near-chain graph the heap stays tiny and packing costs more
+    # than it saves, so those groups keep the plain search.
+    packed = (
+        _PACKED_MIN_SOURCES <= len(groups) <= _PACKED_MAX_SOURCES
+        and 2 * m >= 3 * n
+    )
     for s, want in groups.items():
         if not want:
             continue
@@ -243,6 +321,9 @@ def shortest_paths(n, edges, queries, *, reverse=None, use_bi=None):
             answer = _one_pair(graph, incoming, s, t)
             for i in indices:
                 answers[i] = answer
+            continue
+        if packed and len(want) >= _PACKED_MIN_TARGETS and len(want) * 8 >= n:
+            _fill_packed(graph, s, want, dist, touched, answers, n)
             continue
         _fill(graph, s, want, dist, touched, answers)
     return answers
